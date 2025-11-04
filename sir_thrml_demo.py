@@ -20,6 +20,19 @@ from typing import Tuple
 import numpy as np
 import matplotlib.pyplot as plt
 
+# Globals for JAX/THRML context
+jax = None
+jnp = None
+gammaln = None
+Block = None
+BlockGibbsSpec = None
+sample_states = None
+SamplingSchedule = None
+CategoricalNode = None
+CategoricalEBMFactor = None
+CategoricalGibbsConditional = None
+FactorSamplingProgram = None
+
 
 def sir_numpy(
     N: int,
@@ -120,12 +133,106 @@ def plot_comparison(time, I_np, I_tm, S_np, S_tm, R_np, R_tm, out_prefix=None):
     plt.show()
 
 
+# --- Moved THRML helper functions to module level ---
+def _log_poisson_pmf_vec(k, lam):
+    """Vectorized log Poisson PMF for integer grid k >= 0; supports lam==0. Requires jnp, gammaln."""
+    global jnp, gammaln
+    lam = jnp.asarray(lam)
+    loglam = jnp.where(lam > 0, jnp.log(lam), -jnp.inf)
+    return jnp.where(
+        lam > 0,
+        k * loglam - gammaln(k + 1.0) - lam,
+        jnp.where(k == 0, 0.0, -jnp.inf),
+    )
+
+def _thrml_sample_poisson_truncated(lam, k_max, key):
+    """
+    Use THRML's categorical Gibbs sampler to draw K ~ Poisson(lam), truncated at k_max.
+    Implemented as a unary categorical node with energy E(k) = -log Poisson_pmf(k; lam).
+    Requires jax, jnp, Block, BlockGibbsSpec, sample_states, SamplingSchedule, CategoricalNode, CategoricalEBMFactor, CategoricalGibbsConditional, FactorSamplingProgram.
+    """
+    global jax, jnp, Block, BlockGibbsSpec, sample_states, SamplingSchedule, CategoricalNode, CategoricalEBMFactor, CategoricalGibbsConditional, FactorSamplingProgram
+    K = int(k_max)
+    if K < 0:
+        raise ValueError("k_max must be nonnegative")
+    categories = jnp.arange(K + 1, dtype=jnp.int32)
+    logp = _log_poisson_pmf_vec(categories, lam)
+    energies = (logp).astype(jnp.float32)[jnp.newaxis, :]  
+    node = CategoricalNode()
+    blk = Block([node])
+    spec = BlockGibbsSpec([blk], [])
+    unary_factor = CategoricalEBMFactor([blk], energies)
+    sampler = [CategoricalGibbsConditional(K + 1)]
+    prog = FactorSamplingProgram(spec, sampler, [unary_factor], [])
+    # randomized init to avoid sticking at 0
+    init_state = [jax.random.randint(key, (1, ), 0, K + 1, dtype=jnp.uint8)]
+    schedule = SamplingSchedule(n_warmup=1, n_samples=1, steps_per_sample=1)
+    out = sample_states(key, prog, schedule, init_state, [], [blk])
+    from jax import device_get
+    a = np.asarray(device_get(out[0])).reshape(-1)
+    return int(a[0].item())
+
+def sir_thrml(
+    N: int,
+    S0: int,
+    I0: int,
+    R0: int,
+    beta: float,
+    gamma: float,
+    dt: float,
+    steps: int,
+    n_sims: int,
+    seed: int,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Simulator that delegates all random sampling to THRML via unary categorical factors. Requires JAX/THRML globals set."""
+    global jax
+    S = np.zeros((n_sims, steps + 1), dtype=np.int32)
+    I = np.zeros((n_sims, steps + 1), dtype=np.int32)
+    R = np.zeros((n_sims, steps + 1), dtype=np.int32)
+
+    S[:, 0] = S0
+    I[:, 0] = I0
+    R[:, 0] = R0
+
+    base_key = jax.random.key(seed)
+
+    for sim in range(n_sims):
+        key = jax.random.fold_in(base_key, sim)
+        St = int(S0)
+        It = int(I0)
+        Rt = int(R0)
+
+        for t in range(steps):
+            key, kx, ky = jax.random.split(key, 3)
+
+            lam_x = float(beta * (St * It) / N * dt)
+            lam_y = float(gamma * It * dt)
+
+            # Draw events using THRML; truncate to available susceptibles/infectious
+            X = _thrml_sample_poisson_truncated(lam_x, St, kx)
+            Y = _thrml_sample_poisson_truncated(lam_y, It, ky)
+
+            # Deterministic updates
+            St_next = St - X
+            It_next = It + X - Y
+            Rt_next = Rt + Y
+
+            S[sim, t + 1] = St_next
+            I[sim, t + 1] = It_next
+            R[sim, t + 1] = Rt_next
+
+            St, It, Rt = St_next, It_next, Rt_next
+
+    return S, I, R
+
+
+
 def main():
     parser = argparse.ArgumentParser(description="Stochastic SIR: NumPy vs THRML")
     parser.add_argument("--N", type=int, default=1000, help="Population size")
-    parser.add_argument("--I0", type=int, default=10, help="Initial infectious")
+    parser.add_argument("--I0", type=int, default=1, help="Initial infectious")
     parser.add_argument("--R0", type=int, default=0, help="Initial recovered")
-    parser.add_argument("--beta", type=float, default=10.0, help="Infection rate beta")
+    parser.add_argument("--beta", type=float, default=3.0, help="Infection rate beta")
     parser.add_argument("--gamma", type=float, default=1.0, help="Recovery rate gamma")
     parser.add_argument("--dt", type=float, default=0.1, help="Time step")
     parser.add_argument("--steps", type=int, default=200, help="Number of time steps")
@@ -149,17 +256,19 @@ def main():
         platform = "METAL"
     os.environ["JAX_PLATFORMS"] = platform
 
-    # Now import jax and thrml
+    # Now import jax and thrml, set globals
+    global jax, jnp, gammaln, Block, BlockGibbsSpec, sample_states, SamplingSchedule, CategoricalNode, CategoricalEBMFactor, CategoricalGibbsConditional, FactorSamplingProgram
     import jax
     import jax.numpy as jnp
     from jax.scipy.special import gammaln
-
-    # THRML imports after JAX is configured
     from thrml.block_management import Block
     from thrml.block_sampling import BlockGibbsSpec, sample_states, SamplingSchedule
     from thrml.pgm import CategoricalNode
     from thrml.models.discrete_ebm import CategoricalEBMFactor, CategoricalGibbsConditional
     from thrml.factor import FactorSamplingProgram
+
+    # Assign to globals for use in moved functions
+    globals().update(locals())
 
     # Report backend/device
     try:
@@ -172,102 +281,6 @@ def main():
         print(f"JAX devices: {devs}")
     except Exception:
         pass
-
-    def _log_poisson_pmf_vec(k: jnp.ndarray, lam: float) -> jnp.ndarray:
-        """Vectorized log Poisson PMF for integer grid k >= 0; supports lam==0."""
-        lam = jnp.asarray(lam)
-        loglam = jnp.where(lam > 0, jnp.log(lam), -jnp.inf)
-        return jnp.where(
-            lam > 0,
-            k * loglam - gammaln(k + 1.0) - lam,
-            jnp.where(k == 0, 0.0, -jnp.inf),
-        )
-
-    def _thrml_sample_poisson_truncated(lam: float, k_max: int, key) -> int:
-        """
-        Use THRML's categorical Gibbs sampler to draw K ~ Poisson(lam), truncated at k_max.
-        Implemented as a unary categorical node with energy E(k) = -log Poisson_pmf(k; lam).
-        """
-        K = int(k_max)
-        if K < 0:
-            raise ValueError("k_max must be nonnegative")
-        categories = jnp.arange(K + 1, dtype=jnp.int32)
-        logp = _log_poisson_pmf_vec(categories, lam)
-
-        # energies for k=0..K
-        categories = jnp.arange(K + 1, dtype=jnp.int32)
-        logp = _log_poisson_pmf_vec(categories, lam)
-        energies = (-logp).astype(jnp.float32)[jnp.newaxis, :]   # (1, K+1)
-
-        node = CategoricalNode()
-        blk = Block([node])
-        spec = BlockGibbsSpec([blk], [])
-
-        unary_factor = CategoricalEBMFactor([blk], energies)
-        sampler = [CategoricalGibbsConditional(K + 1)]
-        prog = FactorSamplingProgram(spec, sampler, [unary_factor], [])
-
-        # randomized init to avoid sticking at 0
-        init_state = [jax.random.randint(key, (1, ), 0, K + 1, dtype=jnp.uint8)]
-        schedule = SamplingSchedule(n_warmup=1, n_samples=1, steps_per_sample=2)
-
-        out = sample_states(key, prog, schedule, init_state, [], [blk])
-        
-        from jax import device_get
-        a = np.asarray(device_get(out[0])).reshape(-1)
-        return int(a[0].item())      
-        
-    def sir_thrml(
-        N: int,
-        S0: int,
-        I0: int,
-        R0: int,
-        beta: float,
-        gamma: float,
-        dt: float,
-        steps: int,
-        n_sims: int,
-        seed: int,
-    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Simulator that delegates all random sampling to THRML via unary categorical factors."""
-        S = np.zeros((n_sims, steps + 1), dtype=np.int32)
-        I = np.zeros((n_sims, steps + 1), dtype=np.int32)
-        R = np.zeros((n_sims, steps + 1), dtype=np.int32)
-
-        S[:, 0] = S0
-        I[:, 0] = I0
-        R[:, 0] = R0
-
-        base_key = jax.random.key(seed)
-
-        for sim in range(n_sims):
-            key = jax.random.fold_in(base_key, sim)
-            St = int(S0)
-            It = int(I0)
-            Rt = int(R0)
-
-            for t in range(steps):
-                key, kx, ky = jax.random.split(key, 3)
-
-                lam_x = float(beta * (St * It) / N * dt)
-                lam_y = float(gamma * It * dt)
-
-                # Draw events using THRML; truncate to available susceptibles/infectious
-                X = _thrml_sample_poisson_truncated(lam_x, St, kx)
-                Y = _thrml_sample_poisson_truncated(lam_y, It, ky)
-
-                # Deterministic updates
-                St_next = St - X
-                It_next = It + X - Y
-                Rt_next = Rt + Y
-
-                S[sim, t + 1] = St_next
-                I[sim, t + 1] = It_next
-                R[sim, t + 1] = Rt_next
-
-                St, It, Rt = St_next, It_next, Rt_next
-
-        return S, I, R
 
     S0 = args.N - args.I0 - args.R0
     if S0 < 0:

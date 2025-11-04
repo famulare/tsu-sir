@@ -53,9 +53,9 @@ python -m pip install -r requirements.txt
 ## Run
 
 ```bash
-python sir_thrml_demo.py --n-sims 200 --steps 200 --platform auto
-# On Apple Silicon with jax-metal installed:
-python sir_thrml_demo.py --n-sims 20 --steps 200 --platform metal
+python sir_thrml_demo.py --n-sims 20 --steps 200 --platform cpu
+# On Apple Silicon with jax-metal installed (although METAL is slower on my laptop...):
+python sir_thrml_demo.py --n-sims 20 --steps 200 --platform METAL
 ```
 
 Other flags:
