@@ -1,0 +1,9 @@
+# minimal versions tested
+thrml>=0.1.3
+# older jax required for jax-metal to work https://github.com/jax-ml/jax/issues/27062
+jax==0.5.0
+jaxlib===0.5.0
+# Optional Apple GPU backend on Apple Silicon:
+jax-metal; sys_platform == "darwin" and platform_machine == "arm64"
+numpy>=1.26
+matplotlib>=3.8
