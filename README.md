@@ -84,3 +84,42 @@ Agreement up to Monte Carlo noise demonstrates **stochastic equivalence** of the
 - THRML docs and quick start.  
 - Discrete‑time Poisson SIR formulation (Gamma–Poisson conjugacy is standard).
 
+## Performance Discussion
+
+### Why `sir_thrml` is Extremely Slow
+
+The THRML implementation is fascinating conceptually but orders of magnitude slower than NumPy for this use case:
+
+#### 1. Massive Object Creation Overhead
+
+Each Poisson sample creates 8+ new THRML objects:
+- `CategoricalNode()`, `Block()`, `BlockGibbsSpec()`, `CategoricalEBMFactor()`, `FactorSamplingProgram()`, etc.
+- For 1 simulation × 200 steps × 2 samples per step = 400 calls
+- Each call recreates the entire THRML sampling infrastructure
+
+#### 2. JAX Compilation Hell
+
+- 46.6 seconds spent in compilation (67% of total time)
+- 19,824 cache misses - JAX recompiles for each unique `k_max` value
+- Different `S_t` and `I_t` values → different truncation limits → different computation graphs
+- No reuse of compiled functions
+
+#### 3. Overkill Architecture
+
+- **NumPy**: `rng.poisson(lam)` → direct native call (~microseconds)
+- **THRML**: Creates full probabilistic graphical model, runs block Gibbs sampler, compiles JAX computation graph → ~170ms per sample
+
+#### 4. Algorithmic Complexity
+
+- **NumPy**: O(1) per Poisson sample
+- **THRML**: O(k_max) to build categorical distribution + Gibbs overhead + compilation
+
+#### Performance Ratio
+
+- **NumPy**: ~2ms total for full simulation
+- **THRML**: ~69 seconds for same simulation
+- **~34,500x slower** for equivalent mathematical operations
+
+The THRML approach is a fascinating proof-of-concept showing you can represent Poisson sampling as categorical factors, but it's orders of magnitude slower than direct sampling for this use case.
+
+
